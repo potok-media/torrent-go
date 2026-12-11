@@ -38,6 +38,15 @@ const initMovFlags = "+empty_moov+frag_keyframe+default_base_moof"
 // The segment's own ftyp+moov prefix is stripped after WriteTrailer (the client uses the shared init).
 const segMovFlags = "+delay_moov+frag_discont+frag_keyframe+default_base_moof"
 
+// secondsToTicks converts a source-time boundary back to a stream timestamp.
+// Segment boundaries originate from container timestamps, are converted to seconds for the playlist, and then
+// converted back here. Truncating that round-trip can move an exact keyframe one tick backwards; SeekFrame with
+// BACKWARD then lands on the previous GOP and the copied segment overlaps its predecessor. Nearest-tick rounding
+// preserves the original boundary.
+func secondsToTicks(sec float64, tb astiav.Rational) int64 {
+	return int64(math.Round(sec * float64(tb.Den()) / float64(tb.Num())))
+}
+
 func setFragOpts(dict *astiav.Dictionary, flags string) error {
 	if err := dict.Set("movflags", flags, 0); err != nil {
 		return fmt.Errorf("media: set movflags: %w", err)
@@ -134,10 +143,15 @@ func Segment(ctx context.Context, src io.ReadSeeker, startSec, durSec float64, s
 	inStreams := ifc.Streams()
 	primary := streams[0]
 	ptb := inStreams[primary].TimeBase()
-	// ticks = seconds / (num/den) = seconds * den/num
-	toTicks := func(sec float64) int64 { return int64(sec * float64(ptb.Den()) / float64(ptb.Num())) }
-	startTS := toTicks(startSec)
-	endTS := toTicks(startSec + durSec)
+	startTS := secondsToTicks(startSec, ptb)
+	endTS := secondsToTicks(startSec+durSec, ptb)
+	streamStarts := make(map[int]int64, len(streams))
+	streamEnds := make(map[int]int64, len(streams))
+	for _, streamIdx := range streams {
+		tb := inStreams[streamIdx].TimeBase()
+		streamStarts[streamIdx] = secondsToTicks(startSec, tb)
+		streamEnds[streamIdx] = secondsToTicks(startSec+durSec, tb)
+	}
 
 	fw := newFragWriter(ofc)
 	defer fw.free()
@@ -179,7 +193,7 @@ func Segment(ctx context.Context, src io.ReadSeeker, startSec, durSec float64, s
 			}
 		}
 	}
-	seekTS := int64(startSec * float64(seekTB.Den()) / float64(seekTB.Num()))
+	seekTS := secondsToTicks(startSec, seekTB)
 	if err := ifc.SeekFrame(seekIdx, seekTS, astiav.SeekFlags(astiav.SeekFlagBackward)); err != nil {
 		return nil, fmt.Errorf("media: seek: %w", err)
 	}
@@ -204,6 +218,23 @@ func Segment(ctx context.Context, src io.ReadSeeker, startSec, durSec float64, s
 				pkt.SetPts(pkt.Dts())
 			}
 			if pkt.Pts() != noPTS && pkt.Pts() >= endTS {
+				// We already have the first packet of the next segment. Its DTS is the exact end of this
+				// fragment on the decode timeline, so use it to stamp the held final packet instead of
+				// estimating/reusing the previous frame duration (which leaves a small recurring hole on VFR).
+				if outIdx, copied := copyMap[si]; copied {
+					nextDTS := pkt.Dts()
+					if nextDTS == noPTS {
+						nextDTS = pkt.Pts()
+					}
+					if nextDTS != noPTS {
+						nextDTS = astiav.RescaleQ(
+							nextDTS,
+							inStreams[si].TimeBase(),
+							ofc.Streams()[outIdx].TimeBase(),
+						)
+						fw.setNextDTS(outIdx, nextDTS)
+					}
+				}
 				pkt.Unref()
 				break
 			}
@@ -230,13 +261,19 @@ func Segment(ctx context.Context, src io.ReadSeeker, startSec, durSec float64, s
 			pkt.Unref()
 			continue
 		}
-		// Audio copy: trim the pre-roll the backward seek reads before the grid boundary so segments abut.
-		// (Video copy needs no trim — its grid is keyframe-aligned, so the boundary is exact.)
-		if inStreams[si].CodecParameters().MediaType() == astiav.MediaTypeAudio {
-			if p := pkt.Pts(); p != noPTS && (p < startTS || p >= endTS) {
-				pkt.Unref()
-				continue
+		// BACKWARD seek is allowed to land before the requested boundary. Every copied rendition must therefore
+		// be clipped to its exact source-time window; otherwise video includes the previous GOP while audio starts
+		// at the requested point, producing an A/V discontinuity at every HLS boundary.
+		p := pkt.Pts()
+		if p == noPTS {
+			p = pkt.Dts()
+			if p != noPTS {
+				pkt.SetPts(p)
 			}
+		}
+		if p != noPTS && (p < streamStarts[si] || p >= streamEnds[si]) {
+			pkt.Unref()
+			continue
 		}
 		pkt.SetStreamIndex(outIdx)
 		pkt.RescaleTs(inStreams[si].TimeBase(), ofc.Streams()[outIdx].TimeBase())
@@ -315,10 +352,20 @@ type fragWriter struct {
 	ofc     *astiav.FormatContext
 	held    map[int]*astiav.Packet // per output stream: the packet awaiting its successor's dts
 	lastDur map[int]int64          // per output stream: the last interior duration, reused for the final packet
+	nextDTS map[int]int64          // exact first dts of the next segment, when the demux loop observed it
 }
 
 func newFragWriter(ofc *astiav.FormatContext) *fragWriter {
-	return &fragWriter{ofc: ofc, held: map[int]*astiav.Packet{}, lastDur: map[int]int64{}}
+	return &fragWriter{
+		ofc:     ofc,
+		held:    map[int]*astiav.Packet{},
+		lastDur: map[int]int64{},
+		nextDTS: map[int]int64{},
+	}
+}
+
+func (fw *fragWriter) setNextDTS(streamIndex int, dts int64) {
+	fw.nextDTS[streamIndex] = dts
 }
 
 // write buffers pkt (holding a clone) and flushes the previously-held packet for its stream first, stamping it
@@ -350,6 +397,11 @@ func (fw *fragWriter) write(pkt *astiav.Packet) error {
 func (fw *fragWriter) finish() error {
 	for si, prev := range fw.held {
 		dur := fw.lastDur[si]
+		if nextDTS, ok := fw.nextDTS[si]; ok {
+			if exact := nextDTS - prev.Dts(); exact > 0 {
+				dur = exact
+			}
+		}
 		if dur <= 0 {
 			dur = prev.Duration()
 		}
