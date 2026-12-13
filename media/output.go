@@ -10,19 +10,25 @@ import (
 
 // memWriter is a seekable in-memory sink for the fMP4 muxer. The mov/mp4 muxer seeks back to patch box
 // sizes even in fragmented mode, so a plain bytes.Buffer isn't enough — we back it with a growable slice
-// plus a cursor. All muxer output for one segment fits comfortably in RAM (a few hundred KB–few MB).
+// plus an absolute cursor. Continuous muxers discard committed prefixes, bounding the retained window to
+// roughly one segment while preserving the absolute AVIO position.
 type memWriter struct {
-	buf []byte
-	pos int64
+	buf  []byte
+	base int64 // absolute offset represented by buf[0]; continuous muxers discard committed prefixes
+	pos  int64 // absolute cursor
 }
 
 func (m *memWriter) Write(p []byte) (int, error) {
-	end := m.pos + int64(len(p))
+	if m.pos < m.base {
+		return 0, errors.New("media: write before retained output window")
+	}
+	start := m.pos - m.base
+	end := start + int64(len(p))
 	if end > int64(len(m.buf)) {
 		m.buf = append(m.buf, make([]byte, end-int64(len(m.buf)))...)
 	}
-	copy(m.buf[m.pos:end], p)
-	m.pos = end
+	copy(m.buf[start:end], p)
+	m.pos += int64(len(p))
 	return len(p), nil
 }
 
@@ -34,12 +40,12 @@ func (m *memWriter) Seek(offset int64, whence int) (int64, error) {
 	case io.SeekCurrent:
 		np = m.pos + offset
 	case io.SeekEnd:
-		np = int64(len(m.buf)) + offset
+		np = m.base + int64(len(m.buf)) + offset
 	default:
 		return 0, errors.New("media: bad whence")
 	}
-	if np < 0 {
-		return 0, errors.New("media: negative position")
+	if np < m.base {
+		return 0, errors.New("media: seek before retained output window")
 	}
 	m.pos = np
 	return np, nil
@@ -47,6 +53,20 @@ func (m *memWriter) Seek(offset int64, whence int) (int64, error) {
 
 // Bytes returns the full muxed output written so far.
 func (m *memWriter) Bytes() []byte { return m.buf }
+
+func (m *memWriter) End() int64 { return m.base + int64(len(m.buf)) }
+
+// DiscardBefore bounds a continuous muxer's memory after a fragment has been copied out. Fragmented
+// movenc only appends after the initial moov is committed; a later backward seek is rejected explicitly.
+func (m *memWriter) DiscardBefore(offset int64) error {
+	if offset < m.base || offset > m.End() {
+		return errors.New("media: discard outside output window")
+	}
+	n := offset - m.base
+	m.buf = append(m.buf[:0], m.buf[n:]...)
+	m.base = offset
+	return nil
+}
 
 // openOutput creates an in-memory fragmented-MP4 muxer that writes to mw through a custom AVIO — no temp
 // file, no ffmpeg subprocess. Caller adds streams, then WriteHeader → WriteInterleavedFrame… → WriteTrailer.

@@ -15,8 +15,8 @@ import (
 
 // hlsSegmentSeconds is the target segment length. For the COPY path this is a MINIMUM — computeSegList
 // still cuts on real keyframes, so sparse-keyframe (typical WEB-DL) copy segments stay GOP-length; it only
-// bites the transcode (uniform, forced-keyframe) path + dense-keyframe copy. 6s is the HLS norm: ~3x fewer
-// demux/seek/transcode calls than 2s (each segment is a fresh in-process produce) and fewer forced keyframes.
+// bites the transcode (uniform, forced-keyframe) path + dense-keyframe copy. 6s keeps playlist/request
+// overhead low while continuous generation epochs preserve one media timeline across those boundaries.
 const hlsSegmentSeconds = 6.0
 
 // segList is the deterministic segmentation of a file: a fixed list of content-time boundaries used

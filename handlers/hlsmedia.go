@@ -9,12 +9,10 @@ import (
 	"github.com/potok-media/potok-torrentgo/storage"
 )
 
-// In-process HLS production (TorrentGo v2, multivariant "HLS4"). Each rendition is produced INDEPENDENTLY
-// and single-stream: the VIDEO rendition (audio-agnostic, produced once and shared) and one AUDIO rendition
-// per source track (produced lazily — only the track the client actually loads). Because video and audio
-// are separate renditions, switching audio never re-touches video, and an audio segment is seeked on the
-// audio stream itself (every audio frame is a sync point) so there is no pre-roll seam. A segment is a
-// function call over the RAM torrent cache — no subprocess, no producer to spawn/reposition/reap, no hang.
+// In-process HLS production (TorrentGo v2, multivariant "HLS4"). Video and each selected audio track are
+// separate single-stream renditions, but every rendition now runs as a continuous generation epoch: one
+// demuxer and muxer emit adjacent fragments until a seek replaces the epoch. Switching audio never re-touches
+// video. There is no subprocess or loopback transport.
 
 // streamLayout is a file's source stream map, probed once per file via in-process libav and cached: the
 // primary video stream (+ its codec and source start-PTS, which drive the copy-vs-transcode grid choice)
@@ -147,9 +145,27 @@ func (h *HandlerContext) produceVideoSegment(ctx context.Context, hashHex, fileI
 	return h.produceSegmentRetry(ctx, hashHex, fileIndexStr, []int{layout.video}, sl, n, sl.transcode)
 }
 
+func (h *HandlerContext) produceGenerationVideoSegment(ctx context.Context, generation *hlsGeneration, hashHex, fileIndexStr string, sl *segList, n int) ([]byte, error) {
+	if generation == nil {
+		return h.produceVideoSegment(ctx, hashHex, fileIndexStr, sl, n)
+	}
+	layout, err := h.getStreamLayout(ctx, hashHex, fileIndexStr)
+	if err != nil {
+		return nil, err
+	}
+	if layout.video < 0 {
+		return nil, fmt.Errorf("no video stream")
+	}
+	return h.continuousSegment(ctx, generation, "v", hashHex, fileIndexStr, layout.video, sl.transcode, sl, n)
+}
+
 // --- AUDIO renditions (one per source track; produced lazily) ---
 
 func (h *HandlerContext) produceAudioInit(ctx context.Context, hashHex, fileIndexStr string, rel int) ([]byte, error) {
+	return h.produceGenerationAudioInit(ctx, nil, hashHex, fileIndexStr, rel)
+}
+
+func (h *HandlerContext) produceGenerationAudioInit(ctx context.Context, generation *hlsGeneration, hashHex, fileIndexStr string, rel int) ([]byte, error) {
 	layout, err := h.getStreamLayout(ctx, hashHex, fileIndexStr)
 	if err != nil {
 		return nil, err
@@ -160,7 +176,7 @@ func (h *HandlerContext) produceAudioInit(ctx context.Context, hashHex, fileInde
 	// Non-AAC: the init comes from the continuous-AAC transcoder's frozen codec config, not a per-segment
 	// encoder — so init + every segment describe the identical AAC stream (see continuous-AAC plan).
 	if layout.audioCodecs[rel] != "aac" {
-		cont, cerr := h.getAudioCont(ctx, hashHex, fileIndexStr, rel, nil, 0)
+		cont, cerr := h.getAudioCont(ctx, generation, hashHex, fileIndexStr, rel, nil, 0)
 		if cerr != nil {
 			return nil, cerr
 		}
@@ -187,13 +203,41 @@ func (h *HandlerContext) produceAudioSegment(ctx context.Context, hashHex, fileI
 	// Per-segment re-encoding (the else branch's transcode) gives each segment its own AAC frame phase → overlap
 	// → hls.js bufferAppendError. AAC source tiles fine as a plain copy.
 	if layout.audioCodecs[rel] != "aac" {
-		cont, cerr := h.getAudioCont(ctx, hashHex, fileIndexStr, rel, sl, n)
+		cont, cerr := h.getAudioCont(ctx, nil, hashHex, fileIndexStr, rel, sl, n)
 		if cerr != nil {
 			return nil, cerr
 		}
 		return h.produceAudioSegmentCont(ctx, cont, sl, n)
 	}
 	return h.produceSegmentRetry(ctx, hashHex, fileIndexStr, []int{layout.audios[rel]}, sl, n, false)
+}
+
+func (h *HandlerContext) produceGenerationAudioSegment(
+	ctx context.Context,
+	generation *hlsGeneration,
+	renditionKey, hashHex, fileIndexStr string,
+	rel int,
+	sl *segList,
+	n int,
+) ([]byte, error) {
+	if generation == nil {
+		return h.produceAudioSegment(ctx, hashHex, fileIndexStr, rel, sl, n)
+	}
+	layout, err := h.getStreamLayout(ctx, hashHex, fileIndexStr)
+	if err != nil {
+		return nil, err
+	}
+	if rel < 0 || rel >= len(layout.audios) {
+		return nil, fmt.Errorf("audio track %d out of range", rel)
+	}
+	if layout.audioCodecs[rel] != "aac" {
+		cont, cerr := h.getAudioCont(ctx, generation, hashHex, fileIndexStr, rel, sl, n)
+		if cerr != nil {
+			return nil, cerr
+		}
+		return h.produceAudioSegmentCont(ctx, cont, sl, n)
+	}
+	return h.continuousSegment(ctx, generation, renditionKey, hashHex, fileIndexStr, layout.audios[rel], false, sl, n)
 }
 
 // produceSegmentRetry produces one fMP4 media segment for a single-stream rendition. A far seek can land

@@ -22,8 +22,11 @@ const audioContWaitDeadline = 40 * time.Second
 // getAudioCont returns the continuous-AAC transcoder for one non-AAC audio track, starting it (once) if needed.
 // Coalesced via singleflight so concurrent init/segment requests share one transcoder; the goroutine is detached
 // (context.Background) so a caller leaving doesn't cancel it for the rest, and cancellable on dropTorrent.
-func (h *HandlerContext) getAudioCont(ctx context.Context, hashHex, fileIndexStr string, rel int, sl *segList, n int) (*media.ContinuousAAC, error) {
+func (h *HandlerContext) getAudioCont(ctx context.Context, generation *hlsGeneration, hashHex, fileIndexStr string, rel int, sl *segList, n int) (*media.ContinuousAAC, error) {
 	key := fmt.Sprintf("%s_%s_%d", hashHex, fileIndexStr, rel)
+	if generation != nil {
+		key = fmt.Sprintf("%s_%s_g%s_%d", hashHex, fileIndexStr, generation.id, rel)
+	}
 	if v, ok := h.audioCont.Load(key); ok {
 		cont := v.(*media.ContinuousAAC)
 		if sl == nil {
@@ -100,6 +103,13 @@ func (h *HandlerContext) getAudioCont(ctx context.Context, hashHex, fileIndexStr
 			defer rs.Close()
 			cont.Run(bgCtx, rs, srcIdx)
 		}()
+		if generation != nil {
+			if !generation.addCleanup("audio:"+key, func() {
+				h.dropAudioContKey(key, cont)
+			}) {
+				return nil, errHLSGenerationExpired
+			}
+		}
 		return cont, nil
 	})
 	if err != nil {
@@ -169,14 +179,21 @@ func (h *HandlerContext) dropAudioCont(prefix string) {
 	h.audioCont.Range(func(k, v interface{}) bool {
 		if key, _ := k.(string); strings.HasPrefix(key, prefix) {
 			if cont, ok := v.(*media.ContinuousAAC); ok {
-				cont.Cancel()
-				cont.Free()
+				h.dropAudioContKey(key, cont)
 			}
-			h.audioCont.Delete(k)
-			h.audioContCount.Add(-1)
 		}
 		return true
 	})
+}
+
+func (h *HandlerContext) dropAudioContKey(key string, expected *media.ContinuousAAC) {
+	value, loaded := h.audioCont.LoadAndDelete(key)
+	if !loaded || value != expected {
+		return
+	}
+	expected.Cancel()
+	expected.Free()
+	h.audioContCount.Add(-1)
 }
 
 // maxAudioTranscoders is the concurrent continuous-AAC transcoder cap, DERIVED from the global RAM budget

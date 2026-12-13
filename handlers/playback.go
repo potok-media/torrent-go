@@ -55,6 +55,7 @@ type PlaybackKeepalive struct {
 }
 
 // HandlePlaybackKeepalive godoc
+//
 //	@ID			playbackKeepalive
 //
 //	@Summary		Keep a playback session alive
@@ -95,6 +96,7 @@ func (h *HandlerContext) HandlePlaybackKeepalive(w http.ResponseWriter, r *http.
 }
 
 // HandlePlaybackStop godoc
+//
 //	@ID			playbackStop
 //
 //	@Summary		Stop a playback session
@@ -123,6 +125,7 @@ func (h *HandlerContext) HandlePlaybackStop(w http.ResponseWriter, r *http.Reque
 	s, existed := h.playback[sessionID]
 	delete(h.playback, sessionID)
 	h.lifecycleMu.Unlock()
+	h.hlsGenerations.dropSession(sessionID)
 	if existed {
 		slog.Info("playback session stopped", "sessionId", sessionID, "hash", s.hash, "file", s.file)
 	}
@@ -141,14 +144,19 @@ func (h *HandlerContext) ReapPlaybackSessions() {
 		h.lifecycleMu.Lock()
 		expired := 0
 		var expiredHashes []string
+		var expiredSessionIDs []string
 		for id, s := range h.playback {
 			if s.lastPing.Before(cutoff) {
 				delete(h.playback, id)
 				expired++
 				expiredHashes = append(expiredHashes, s.hash)
+				expiredSessionIDs = append(expiredSessionIDs, id)
 			}
 		}
 		h.lifecycleMu.Unlock()
+		for _, sessionID := range expiredSessionIDs {
+			h.hlsGenerations.dropSession(sessionID)
+		}
 		if expired > 0 {
 			slog.Info("playback sessions expired", "count", expired, "hashes", expiredHashes)
 		}

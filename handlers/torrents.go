@@ -49,6 +49,7 @@ type HandlerContext struct {
 	audioContSFG    singleflight.Group // coalesce concurrent starts of the same track's continuous transcoder
 	audioContCount  atomic.Int64       // live continuous-AAC transcoders (~100MB each); capped by Config.MaxAudioTranscoders
 	hlsSegCache     segCache           // LRU of produced segment bytes — serving source, decoupled from sessions
+	hlsGenerations  *hlsGenerationManager
 	// One lock over the torrent lifecycle: playback sessions + the drop grace clock. Single owner of that
 	// state (anacrolix/Jellyfin shape), so the old Delete-outside-lock / LoadOrStore-before-lock races
 	// can't recur. Rule: hold it only to read/mutate these maps; do the blocking torrent Drop OUTSIDE it.
@@ -65,12 +66,13 @@ type HandlerContext struct {
 
 func NewHandlerContext(engine *bt.Engine, sm *speed.Monitor, cfg *config.Config, ts *ThumbnailService) *HandlerContext {
 	hc := &HandlerContext{
-		Engine:       engine,
-		SpeedMonitor: sm,
-		Config:       cfg,
-		ThumbService: ts,
-		Catalog:      catalog.NewPersistent(catalogDir(cfg)),
-		StartedAt:    time.Now(),
+		Engine:         engine,
+		SpeedMonitor:   sm,
+		Config:         cfg,
+		ThumbService:   ts,
+		Catalog:        catalog.NewPersistent(catalogDir(cfg)),
+		StartedAt:      time.Now(),
+		hlsGenerations: newHLSGenerationManager(),
 	}
 	if cfg != nil && cfg.HlsCacheBytes > 0 {
 		hc.hlsSegCache.maxBytes = cfg.HlsCacheBytes
@@ -218,6 +220,7 @@ type TorrentFilesResponse struct {
 }
 
 // HandleGetFiles godoc
+//
 //	@ID			addTorrentFiles
 //
 //	@Summary		Resolve a torrent and list its media files
@@ -428,6 +431,7 @@ func (h *HandlerContext) HandleGetFiles(w http.ResponseWriter, r *http.Request) 
 }
 
 // HandleGetStatus godoc
+//
 //	@ID			getTorrentStatus
 //
 //	@Summary		Get live status of one torrent
@@ -508,6 +512,7 @@ func (h *HandlerContext) HandleGetStatus(w http.ResponseWriter, r *http.Request)
 }
 
 // HandleDeleteTorrent godoc
+//
 //	@ID			deleteTorrent
 //
 //	@Summary		Drop a torrent
@@ -573,6 +578,7 @@ func (h *HandlerContext) dropTorrent(infoHash metainfo.Hash, hashHex, reason str
 	}
 	h.timecodeCache.Delete(hashHex)
 	h.hlsSegCache.purgePrefix(prefix)
+	h.hlsGenerations.dropHash(hashHex)
 	h.dropAudioCont(prefix) // stop + free continuous-AAC transcoders (goroutine + ~100MB/track)
 
 	// Close (sets closed=true → no resurrection) then Drop; both can block on the torrent client's own
@@ -609,6 +615,7 @@ func (h *HandlerContext) dropTorrent(infoHash metainfo.Hash, hashHex, reason str
 }
 
 // HandleGetDiagnostics godoc
+//
 //	@ID			getTorrentDiagnostics
 //
 //	@Summary		Get swarm diagnostics for one torrent

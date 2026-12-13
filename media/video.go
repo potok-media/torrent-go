@@ -43,6 +43,8 @@ type videoEncoder struct {
 	hdr10      bool
 	toneMapHW  bool
 	forceSWMap bool
+
+	forceKeyframeAt int64 // source timebase; first frame at/after this boundary is forced intra
 }
 
 // mpeg4UnpackBSF returns an initialized mpeg4_unpack_bframes bitstream filter for an MPEG-4 Part 2 (DivX/Xvid)
@@ -155,28 +157,29 @@ func newVideoEncoder(ifc, ofc *astiav.FormatContext, srcIdx int, startTS, endTS 
 		fmt.Sprintf("video|%s|%t|%s", decCodec.Name(), hwDecode, encCodec.Name()), attrs...)
 
 	return &videoEncoder{
-		ofc:         ofc,
-		outIdx:      out.Index(),
-		w:           fw,
-		dec:         dec,
-		enc:         enc,
-		hwDevCtx:    hwDevCtx,
-		hwFramesCtx: hwFramesCtx,
-		inTimeBase:  in.TimeBase(),
-		decFrm:      astiav.AllocFrame(),
-		transferFrm: transferFrm,
-		scaled:      astiav.AllocFrame(),
-		uploadFrm:   uploadFrm,
-		pkt:         astiav.AllocPacket(),
-		bsf:         bsf,
-		bsfPkt:      bsfPkt,
-		startTS:     startTS,
-		endTS:       endTS,
-		lastPTS:     noPTS,
-		lastDTS:     noPTS,
-		hwDecode:    hwDecode,
-		sourceHDR:   isHDRTransfer(transfer),
-		hdr10:       transfer == astiav.ColorTransferCharacteristicSmpte2084,
+		ofc:             ofc,
+		outIdx:          out.Index(),
+		w:               fw,
+		dec:             dec,
+		enc:             enc,
+		hwDevCtx:        hwDevCtx,
+		hwFramesCtx:     hwFramesCtx,
+		inTimeBase:      in.TimeBase(),
+		decFrm:          astiav.AllocFrame(),
+		transferFrm:     transferFrm,
+		scaled:          astiav.AllocFrame(),
+		uploadFrm:       uploadFrm,
+		pkt:             astiav.AllocPacket(),
+		bsf:             bsf,
+		bsfPkt:          bsfPkt,
+		startTS:         startTS,
+		endTS:           endTS,
+		lastPTS:         noPTS,
+		lastDTS:         noPTS,
+		forceKeyframeAt: noPTS,
+		hwDecode:        hwDecode,
+		sourceHDR:       isHDRTransfer(transfer),
+		hdr10:           transfer == astiav.ColorTransferCharacteristicSmpte2084,
 	}, nil
 }
 
@@ -278,6 +281,7 @@ func openVideoEncoderCandidate(in *astiav.Stream, dec *astiav.CodecContext, ofc 
 	enc.SetSampleAspectRatio(dec.SampleAspectRatio())
 	enc.SetProfile(astiav.ProfileH264High)
 	enc.SetMaxBFrames(0)
+	enc.SetFlags(enc.Flags().Add(astiav.CodecContextFlagClosedGop))
 	if isHDRTransfer(in.CodecParameters().ColorTransferCharacteristic()) {
 		enc.SetColorPrimaries(astiav.ColorPrimariesBt709)
 		enc.SetColorTransferCharacteristic(astiav.ColorTransferCharacteristicBt709)
@@ -551,14 +555,20 @@ func (v *videoEncoder) prepareSoftwareFrame(frame *astiav.Frame) error {
 }
 
 func (v *videoEncoder) encodeReadyFrame(frame *astiav.Frame) error {
+	sourcePTS := frame.Pts()
 	// Rescale PTS to encoder timebase to prevent timebase mismatch (R6)
-	pts := astiav.RescaleQ(frame.Pts(), v.inTimeBase, v.enc.TimeBase())
+	pts := astiav.RescaleQ(sourcePTS, v.inTimeBase, v.enc.TimeBase())
 	frame.SetPts(pts)
 
 	// Clear the source picture type: a uniform-grid segment starts MID-GOP, so the decoded first frame is
 	// a B/P frame. Passing that type to libx264 conflicts with "frame 0 must be an IDR" ("specified frame
 	// type … not compatible with keyframe interval") and skews frame typing. NONE lets the encoder decide.
-	frame.SetPictureType(astiav.PictureTypeNone)
+	if v.forceKeyframeAt != noPTS && sourcePTS >= v.forceKeyframeAt {
+		frame.SetPictureType(astiav.PictureTypeI)
+		v.forceKeyframeAt = noPTS
+	} else {
+		frame.SetPictureType(astiav.PictureTypeNone)
+	}
 	return v.encode(frame)
 }
 

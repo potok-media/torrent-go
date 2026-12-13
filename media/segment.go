@@ -353,6 +353,11 @@ type fragWriter struct {
 	held    map[int]*astiav.Packet // per output stream: the packet awaiting its successor's dts
 	lastDur map[int]int64          // per output stream: the last interior duration, reused for the final packet
 	nextDTS map[int]int64          // exact first dts of the next segment, when the demux loop observed it
+	direct  bool                   // single-stream continuous muxers use av_write_frame so frag_custom can flush
+	cutAt   int64
+	cutting bool
+	cut     bool
+	queued  []*astiav.Packet
 }
 
 func newFragWriter(ofc *astiav.FormatContext) *fragWriter {
@@ -371,13 +376,28 @@ func (fw *fragWriter) setNextDTS(streamIndex int, dts int64) {
 // write buffers pkt (holding a clone) and flushes the previously-held packet for its stream first, stamping it
 // with the exact dts gap. The caller keeps ownership of pkt and may Unref it afterwards.
 func (fw *fragWriter) write(pkt *astiav.Packet) error {
+	if fw.cutting {
+		timestamp := pkt.Pts()
+		if timestamp == noPTS {
+			timestamp = pkt.Dts()
+		}
+		if timestamp != noPTS && timestamp >= fw.cutAt {
+			clone := pkt.Clone()
+			if clone == nil {
+				return errors.New("media: fragWriter: boundary packet clone failed")
+			}
+			fw.queued = append(fw.queued, clone)
+			fw.cut = true
+			return nil
+		}
+	}
 	si := pkt.StreamIndex()
 	if prev := fw.held[si]; prev != nil {
 		if d := pkt.Dts() - prev.Dts(); d > 0 {
 			prev.SetDuration(d)
 			fw.lastDur[si] = d
 		}
-		werr := fw.ofc.WriteInterleavedFrame(prev) // consumes prev's data ref
+		werr := fw.writeFrame(prev) // consumes prev's data ref
 		prev.Free()
 		if werr != nil {
 			delete(fw.held, si)
@@ -392,6 +412,40 @@ func (fw *fragWriter) write(pkt *astiav.Packet) error {
 	return nil
 }
 
+// startFragment installs the next output-time boundary and replays packets encoded just beyond the
+// previous boundary. It is used by a long-lived transcoder, whose decoder/encoder may run ahead.
+func (fw *fragWriter) startFragment(cutAt int64) error {
+	fw.cutAt = cutAt
+	fw.cutting = true
+	fw.cut = false
+	queued := fw.queued
+	fw.queued = nil
+	for _, pkt := range queued {
+		err := fw.write(pkt)
+		pkt.Free()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (fw *fragWriter) boundaryDTS(streamIndex int) (int64, bool) {
+	for _, pkt := range fw.queued {
+		if pkt.StreamIndex() != streamIndex {
+			continue
+		}
+		dts := pkt.Dts()
+		if dts == noPTS {
+			dts = pkt.Pts()
+		}
+		if dts != noPTS {
+			return dts, true
+		}
+	}
+	return 0, false
+}
+
 // finish flushes each stream's final held packet, stamping it with the last known interior duration so the
 // segment's last sample carries a real duration (no movenc estimate). Call once before WriteTrailer.
 func (fw *fragWriter) finish() error {
@@ -402,6 +456,7 @@ func (fw *fragWriter) finish() error {
 				dur = exact
 			}
 		}
+		delete(fw.nextDTS, si)
 		if dur <= 0 {
 			dur = prev.Duration()
 		}
@@ -409,7 +464,7 @@ func (fw *fragWriter) finish() error {
 			dur = 1
 		}
 		prev.SetDuration(dur)
-		werr := fw.ofc.WriteInterleavedFrame(prev)
+		werr := fw.writeFrame(prev)
 		prev.Free()
 		delete(fw.held, si)
 		if werr != nil {
@@ -419,12 +474,23 @@ func (fw *fragWriter) finish() error {
 	return nil
 }
 
+func (fw *fragWriter) writeFrame(pkt *astiav.Packet) error {
+	if fw.direct {
+		return fw.ofc.WriteFrame(pkt)
+	}
+	return fw.ofc.WriteInterleavedFrame(pkt)
+}
+
 // free releases any still-held packets (error paths); safe to defer.
 func (fw *fragWriter) free() {
 	for si, p := range fw.held {
 		p.Free()
 		delete(fw.held, si)
 	}
+	for _, p := range fw.queued {
+		p.Free()
+	}
+	fw.queued = nil
 }
 
 // firstBoxOffset returns the byte offset of the first top-level MP4 box of the given 4-char type, or -1.
